@@ -26,6 +26,9 @@ const CATALOG = path.join(ROOT, "models.json")
 // Same override the proxy honours, so the bot can be pointed at a stub in tests.
 const UPSTREAM = (process.env.ZEN_URL ?? "https://opencode.ai/inference/v1").replace(/\/+$/, "")
 const UA = process.env.ZEN_UA ?? "opencode/1.18.35"
+const FETCH_TIMEOUT_MS = Math.max(1000, Number(process.env.SYNC_TIMEOUT_MS) || 20_000)
+const FETCH_RETRIES = Math.max(0, Math.min(5, Number.isFinite(Number(process.env.SYNC_RETRIES)) ? Math.floor(Number(process.env.SYNC_RETRIES)) : 2))
+const FETCH_RETRY_DELAY_MS = Math.max(0, Number.isFinite(Number(process.env.SYNC_RETRY_DELAY_MS)) ? Number(process.env.SYNC_RETRY_DELAY_MS) : 1000)
 // Free models that do not carry the `-free` suffix. `big-pickle` is a stealth
 // model that upstream prices at zero, so a plain suffix filter would drop it.
 const KNOWN_FREE = new Set(["big-pickle"])
@@ -53,14 +56,42 @@ function readCatalog() {
   }
 }
 
+function retryAfterMs(header) {
+  if (!header) return 0
+  const sec = Number(header)
+  if (Number.isFinite(sec) && sec > 0) return Math.min(sec * 1000, 10_000)
+  const at = Date.parse(header)
+  if (Number.isFinite(at)) return Math.min(Math.max(0, at - Date.now()), 10_000)
+  return 0
+}
+
 async function fetchUpstreamModels() {
-  const res = await fetch(`${UPSTREAM}/models`, {
-    headers: { accept: "application/json", "user-agent": UA },
-    signal: AbortSignal.timeout(20_000),
-  })
-  if (!res.ok) throw new Error(`${UPSTREAM}/models -> ${res.status}`)
-  const parsed = await res.json()
-  return (parsed.data ?? []).map((m) => m?.id).filter((id) => typeof id === "string")
+  let lastErr = null
+  for (let attempt = 0; attempt <= FETCH_RETRIES; attempt++) {
+    try {
+      const res = await fetch(`${UPSTREAM}/models`, {
+        headers: { accept: "application/json", "user-agent": UA },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+      if (res.ok) {
+        const parsed = await res.json()
+        return (parsed.data ?? []).map((m) => m?.id).filter((id) => typeof id === "string")
+      }
+      const err = new Error(`${UPSTREAM}/models -> ${res.status}`)
+      const retryable = res.status === 429 || res.status >= 500
+      if (!retryable || attempt >= FETCH_RETRIES) throw err
+      const wait = Math.max(FETCH_RETRY_DELAY_MS * (attempt + 1), retryAfterMs(res.headers.get("retry-after")))
+      log(`upstream ${res.status}; retrying in ${wait}ms (${attempt + 1}/${FETCH_RETRIES})`)
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    } catch (err) {
+      lastErr = err
+      if (attempt >= FETCH_RETRIES || /-> 4(?!29)\d\d$/.test(String(err?.message ?? ""))) throw err
+      const wait = FETCH_RETRY_DELAY_MS * (attempt + 1)
+      log(`upstream fetch error (${err.message}); retrying in ${wait}ms (${attempt + 1}/${FETCH_RETRIES})`)
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    }
+  }
+  throw lastErr ?? new Error("upstream fetch failed")
 }
 
 function isFree(id) {
@@ -108,7 +139,18 @@ async function main() {
   const token = process.env.GITHUB_TOKEN
   const repo = process.env.GITHUB_REPOSITORY
   if (token && repo) {
-    execFileSync("git", ["push", `https://x-access-token:${token}@github.com/${repo}.git`, "HEAD:refs/heads/main"], { cwd: ROOT })
+    // Pass credentials via GIT_CONFIG_* env vars instead of embedding the token
+    // in the push URL argument, so the token never appears in argv or error logs.
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64")
+    execFileSync("git", ["push", `https://github.com/${repo}.git`, "HEAD:refs/heads/main"], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+      },
+    })
     log("pushed to main")
   } else {
     log("no GITHUB_TOKEN/GITHUB_REPOSITORY — commit made locally, not pushed")
@@ -116,6 +158,8 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err)
+  const token = process.env.GITHUB_TOKEN
+  const msg = token && err?.message ? String(err.message).split(token).join("[REDACTED]") : err
+  console.error(msg)
   process.exit(1)
 })
